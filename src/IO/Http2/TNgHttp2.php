@@ -108,6 +108,13 @@ final class TNgHttp2
 	 */
 	public const ERR_PUSH_DISABLED = -528;
 
+	/**
+	 * @var int The nghttp2 flow-control error code.  {@see TH2Session::onInvalidFrame} reports it for
+	 *   DATA dropped over the {@see TH2Session::getMaxIncomingBufferSize() incoming buffer limit}.
+	 * @since 1.6.0
+	 */
+	public const ERR_FLOW_CONTROL = -524;
+
 	/** @var int The HTTP/2 error code for a clean close (RST_STREAM / GOAWAY). */
 	public const NO_ERROR = 0x00;
 
@@ -127,17 +134,25 @@ final class TNgHttp2
 	public const CANCEL = 0x08;
 
 	/**
-	 * @var string The oldest libnghttp2 this binding loads: the `nghttp2_ssize` API (`*_send2`,
-	 *   `*_recv2`, `*_request2`, `*_response2`, `data_provider2`, `error_callback2`) arrived in 1.60.0.
+	 * @var int The HTTP/2 ENHANCE_YOUR_CALM error code: the peer generates excessive load.
+	 * @since 1.6.0
+	 */
+	public const ENHANCE_YOUR_CALM = 0x0b;
+
+	/**
+	 * @var string The oldest libnghttp2 this binding loads.  The `nghttp2_ssize` API (`*_send2`,
+	 *   `*_recv2`, `*_request2`, `*_response2`, `data_provider2`, `error_callback2`) arrived in 1.60.0;
+	 *   1.61.0 bounds the CONTINUATION frames of a header block (CVE-2024-28182), which 1.60.0
+	 *   processed without limit.  1.61.0 since 1.6.0.
 	 * @since 1.2.0
 	 */
-	public const MIN_VERSION = '1.60.0';
+	public const MIN_VERSION = '1.61.0';
 
 	/**
 	 * @var int {@see MIN_VERSION} as nghttp2's `version_num` (`major << 16 | minor << 8 | patch`).
 	 * @since 1.2.0
 	 */
-	private const MIN_VERSION_NUM = 0x013c00;
+	private const MIN_VERSION_NUM = 0x013d00;
 
 	/**
 	 * @var string The declarations of the version probe, valid for every libnghttp2 release.

@@ -3,6 +3,37 @@
 All notable changes to `belisoful/prado-http2` are recorded here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions follow [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Security
+- `TH2Session::pump()` drained all of `send()` into an output buffer with no limit. A peer that sent and never read ended a server process with a fatal memory error, which no caller can catch: a PING flood grew memory byte for byte with the input, because nghttp2's flood guard only counts acknowledgements still in its own queue and the pump kept that queue empty. A peer that granted a 2^31-1 flow-control window did the same with response DATA, even under an explicit `writeAsync()` high-water mark. The pump now holds at most about 64 KiB and stops draining nghttp2 past that, so frames wait in nghttp2's queue and stream bytes in their `TH2Stream`. The flood now ends with `http2_session_recv_failed` ("Flooding was detected") from `pump()` after about 0.1 MB, and the writer waits. Affects 1.3.0 to 1.5.0.
+- The default `writeAsync()` high-water mark was the peer's stream window, so a peer granting a 2 GiB window let a stream's queue grow without bound. The default is now that window capped at 256 KiB (`TH2Stream::DEFAULT_WRITE_HIGH_WATER_MARK`).
+- A client stream merged every 1xx response into its headers. Each block stayed under the 64 KiB header list limit, but the union grew without bound: 1,200 `103` responses (17 MB on the wire) ended a client at a 128 MB `memory_limit`. A 1xx response now goes to `TH2Stream::getInformationalHeaders()` and replaces the one before. Affects every release since 1.0.0.
+- Received trailers were merged into the stream's headers and replaced them, so a client could send `authorization`, `cookie`, or `content-type` again in its request trailers and code that read the headers after the body saw those values instead of the ones `onRequest` saw (RFC 9110 §6.5.1). Trailers now go to `TH2Stream::getTrailers()` and leave `getHeaders()` as it was. Affects every release since 1.0.0.
+- Under automatic flow control (the default) a body the application did not read was buffered without limit; an anonymous client ended a server process by uploading more than `memory_limit`. A session's streams now hold at most 16 MiB unread together (`TH2Session::DEFAULT_MAX_INCOMING_BUFFER_SIZE`). DATA that would pass the limit is dropped, its stream is reset (RST_STREAM ENHANCE_YOUR_CALM), and `onInvalidFrame` is raised with `error` `TNgHttp2::ERR_FLOW_CONTROL`.
+- `TNgHttp2::MIN_VERSION` is now 1.61.0. libnghttp2 1.60.0 processes the CONTINUATION frames of a header block without limit (CVE-2024-28182, fixed upstream in 1.61.0); a 1.60.x library is now reported as `http2_library_too_old`.
+
+### Added
+- `TH2Stream::getTrailers()` and `getTrailer($name)`: the trailing header block the peer sent. `pushTrailers()` is the session side.
+- `TH2Stream::getInformationalHeaders()`: the latest 1xx response a client stream received, `:status` included. `pushInformationalHeaders()` is the session side.
+- `TH2Stream::getHeaderValues($name)`: every value of a header field, kept apart. Repeated `set-cookie` fields were joined with `, `, and a cookie whose `Expires` holds a comma could not be split back (RFC 9110 §5.3). `getHeader()` still returns the joined form. `mergeHeaderValues()` is the session side.
+- `TH2Options::setMaxIncomingBufferSize($bytes)` / `getMaxIncomingBufferSize()`, `TH2Session::getMaxIncomingBufferSize()`, and `TH2Session::DEFAULT_MAX_INCOMING_BUFFER_SIZE` (16 MiB). Null is the default, `0` turns the limit off.
+- `TH2Stream::DEFAULT_WRITE_HIGH_WATER_MARK` (256 KiB).
+- `TNgHttp2::ENHANCE_YOUR_CALM` (0x0b) and `TNgHttp2::ERR_FLOW_CONTROL` (-524).
+- `TH2Session::normalizeHeaders($headers, $trailers = false)` is public and static: the validation `request()`, `respond()`, `submitTrailers()`, and `sendTrailers()` apply. A subclass may override it; `request()`, `respond()`, and `submitTrailers()` call it through `static::`.
+
+### Changed
+- Outgoing headers are checked against more of RFC 9113 and throw `http2_header_invalid` where nghttp2 sent them and the peer reset the stream (-531) or dropped the field: the connection-specific fields of §8.2.2 (`connection`, `keep-alive`, `proxy-connection`, `transfer-encoding`, `upgrade`, and `te` other than `trailers`), a pseudo-header HTTP/2 does not define, a pseudo-header in trailers, and a value that starts or ends with a space or tab (§8.2.1).
+- `TH2Stream::sendTrailers()` validates the trailers when it is called. An invalid block was accepted and failed later, inside the data provider, so the exception left a later `send()` or `pump()` and the stream was reset. The trailers are stored normalized.
+- DATA on a pushed stream (push enabled explicitly) is returned to the connection window under `ConsumeOnRead` or `NoAutoWindowUpdate`. It was discarded without accounting, and the connection stalled for every stream after 64 KiB of pushed data.
+
+### Upgrading
+- Code that read trailers with `getHeader()` or `getHeaders()` reads them with `getTrailer()`/`getTrailers()`. Code that read a 1xx response with `getHeader()` (in `onInformationalResponse`, or a `103`'s `link` after the final response) reads it with `getInformationalHeaders()`. On a client stream `getHeader(':status')` is null until the final response.
+- A server whose application collects bodies larger than 16 MiB before reading them raises `TH2Options::setMaxIncomingBufferSize()`, or sets `0`.
+- A caller that sent a connection-specific field or a value with leading or trailing whitespace removes or trims it; the call now throws where the stream used to fail on the wire.
+- A `writeAsync()` caller that relied on the peer's large window to write without waiting sets `setWriteHighWaterMark()`.
+- Install libnghttp2 1.61.0 or newer.
+
 ## [1.5.0] - 2026-11-10
 
 ### Added

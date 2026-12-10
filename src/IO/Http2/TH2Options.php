@@ -27,10 +27,13 @@ use Prado\TComponent;
  *    backpressure).  It turns nghttp2's automatic window updates off.
  *  - {@see setMaxHeaderListSize() MaxHeaderListSize}: the largest header list the session accepts
  *    in one header block.  Null means {@see TH2Session::DEFAULT_MAX_HEADER_LIST_SIZE}.
+ *  - {@see setMaxIncomingBufferSize() MaxIncomingBufferSize}: the most received bytes the session's
+ *    streams hold unread together.  Null means {@see TH2Session::DEFAULT_MAX_INCOMING_BUFFER_SIZE}.
  *
  * A session with no options uses nghttp2's defaults (automatic flow control) and the default
  * header list limit.  Under automatic flow control nghttp2 reopens the window as DATA arrives, so
- * a stream buffers whatever the peer sends until the application reads it.  The local maximum
+ * a stream buffers what the peer sends until the application reads it, up to the incoming buffer
+ * limit.  The local maximum
  * concurrent streams is a SETTING, set with {@see TH2Session::submitSettings()} using
  * {@see TNgHttp2::SETTINGS_MAX_CONCURRENT_STREAMS}; a server advertises
  * {@see TH2Session::DEFAULT_MAX_CONCURRENT_STREAMS} when the caller gives none.
@@ -51,6 +54,9 @@ class TH2Options extends TComponent
 
 	/** @var ?int The largest accepted header list in bytes, 0 for no limit, or null for the default. */
 	private ?int $_maxHeaderListSize = null;
+
+	/** @var ?int The most unread received bytes across the session's streams, 0 for no limit, or null for the default. */
+	private ?int $_maxIncomingBufferSize = null;
 
 	// =========================================================================
 	// Self-Encapsulated Accessors
@@ -134,6 +140,26 @@ class TH2Options extends TComponent
 	protected function setMaxHeaderListSizeDirect(?int $value): void
 	{
 		$this->_maxHeaderListSize = $value;
+	}
+
+	/**
+	 * Returns the raw incoming buffer limit.
+	 * @return ?int The raw limit in bytes, 0 for no limit, or null for the default.
+	 * @since 1.6.0
+	 */
+	protected function getMaxIncomingBufferSizeDirect(): ?int
+	{
+		return $this->_maxIncomingBufferSize;
+	}
+
+	/**
+	 * Sets the raw incoming buffer limit.
+	 * @param ?int $value The raw limit in bytes, 0 for no limit, or null for the default.
+	 * @since 1.6.0
+	 */
+	protected function setMaxIncomingBufferSizeDirect(?int $value): void
+	{
+		$this->_maxIncomingBufferSize = $value;
 	}
 
 	// =========================================================================
@@ -231,6 +257,32 @@ class TH2Options extends TComponent
 	}
 
 	/**
+	 * Returns the most received bytes the session's streams hold unread together.
+	 * @return ?int The limit in bytes, 0 for no limit, or null for
+	 *   {@see TH2Session::DEFAULT_MAX_INCOMING_BUFFER_SIZE}.
+	 * @since 1.6.0
+	 */
+	public function getMaxIncomingBufferSize(): ?int
+	{
+		return $this->getMaxIncomingBufferSizeDirect();
+	}
+
+	/**
+	 * Sets the most received bytes the session's streams hold unread together.  A DATA chunk that
+	 * would take the unread total past the limit is dropped and its stream is reset
+	 * (RST_STREAM ENHANCE_YOUR_CALM).  Under automatic flow control the peer's window reopens as
+	 * DATA arrives, so this limit is what bounds a body the application does not read.  Under
+	 * {@see setConsumeOnRead() ConsumeOnRead} the windows bound the buffers first.  A negative value
+	 * is treated as zero.
+	 * @param ?int $value The limit in bytes, 0 for no limit, or null for the default.
+	 * @since 1.6.0
+	 */
+	public function setMaxIncomingBufferSize(?int $value): void
+	{
+		$this->setMaxIncomingBufferSizeDirect($value === null ? null : max(0, $value));
+	}
+
+	/**
 	 * Indicates whether every option holds its default.
 	 * @return bool Whether no option is set.
 	 */
@@ -239,6 +291,7 @@ class TH2Options extends TComponent
 		return $this->getPeerMaxConcurrentStreamsDirect() === null
 			&& !$this->getNoAutoWindowUpdateDirect()
 			&& !$this->getConsumeOnReadDirect()
-			&& $this->getMaxHeaderListSizeDirect() === null;
+			&& $this->getMaxHeaderListSizeDirect() === null
+			&& $this->getMaxIncomingBufferSizeDirect() === null;
 	}
 }

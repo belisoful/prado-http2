@@ -26,7 +26,9 @@ use Revolt\EventLoop\Suspension;
  * resumes the stream so nghttp2 pulls the new bytes.
  *
  * The stream carries the request or response {@see getHeaders() headers}, including the HTTP/2
- * pseudo-headers (`:method`, `:path`, `:protocol`, `:status`, ...).  It is not seekable; a seek
+ * pseudo-headers (`:method`, `:path`, `:protocol`, `:status`, ...).  Received trailers
+ * ({@see getTrailers()}) and the latest informational response ({@see getInformationalHeaders()})
+ * are kept apart from them.  It is not seekable; a seek
  * throws.  Reads are non-blocking: {@see read()} returns the buffered bytes, or '' when none
  * have arrived yet.  The stream is at {@see eof()} once the peer half-closes and the buffer is
  * drained.  {@see markLocalClosed()} finishes a finite body: the queued bytes flush and the
@@ -50,8 +52,9 @@ use Revolt\EventLoop\Suspension;
  * {@see writeAsync()} is the fiber-aware write with backpressure: it queues the bytes and
  * suspends the fiber while more than the {@see getWriteHighWaterMark() high-water mark} is
  * queued, until the data provider drains the queue into DATA frames.  The mark defaults to the
- * peer's remaining flow-control window for the stream, so the queue tracks what the peer can
- * accept.  {@see awaitResponse()} suspends a client fiber until the final response headers
+ * peer's remaining flow-control window for the stream, capped at
+ * {@see DEFAULT_WRITE_HIGH_WATER_MARK}, so the queue tracks what the peer can accept.
+ * {@see awaitResponse()} suspends a client fiber until the final response headers
  * arrive (a `:status` other than 1xx).  One fiber waits per condition; a second concurrent wait
  * of the same kind throws.
  *
@@ -96,6 +99,13 @@ class TH2Stream extends TComponent implements StreamInterface
 	 * @since 1.2.0
 	 */
 	private const COMPACT_THRESHOLD = 1048576;
+
+	/**
+	 * @var int The most queued outgoing bytes {@see writeAsync()} allows before it waits when no
+	 *   {@see setWriteHighWaterMark() mark} is set: 256 KiB, or the peer's window when that is smaller.
+	 * @since 1.6.0
+	 */
+	public const DEFAULT_WRITE_HIGH_WATER_MARK = 262144;
 
 	/** @var TH2Session The owning session. */
 	private TH2Session $_session;
@@ -153,6 +163,15 @@ class TH2Stream extends TComponent implements StreamInterface
 
 	/** @var bool Whether the stream is reset (NO_ERROR) once this side has ended and the peer still sends. */
 	private bool $_resetAfterEnd = false;
+
+	/** @var array<string, list<string>> The separate values of the header fields received more than once. */
+	private array $_headerValues = [];
+
+	/** @var array<string, string> The trailing header block received from the peer. */
+	private array $_receivedTrailers = [];
+
+	/** @var array<string, string> The latest informational (1xx) response received from the peer. */
+	private array $_informationalHeaders = [];
 
 	/**
 	 * Creates the stream of one HTTP/2 stream id on a session.
@@ -528,6 +547,66 @@ class TH2Stream extends TComponent implements StreamInterface
 		$this->_resetAfterEnd = $value;
 	}
 
+	/**
+	 * Returns the raw separate values of the header fields received more than once.
+	 * @return array<string, list<string>> The values by field name.
+	 * @since 1.6.0
+	 */
+	protected function getHeaderValuesDirect(): array
+	{
+		return $this->_headerValues;
+	}
+
+	/**
+	 * Sets the raw separate values of the header fields received more than once.
+	 * @param array<string, list<string>> $value The values by field name.
+	 * @since 1.6.0
+	 */
+	protected function setHeaderValuesDirect(array $value): void
+	{
+		$this->_headerValues = $value;
+	}
+
+	/**
+	 * Returns the raw trailing header block received from the peer.
+	 * @return array<string, string> The received trailers.
+	 * @since 1.6.0
+	 */
+	protected function getReceivedTrailersDirect(): array
+	{
+		return $this->_receivedTrailers;
+	}
+
+	/**
+	 * Sets the raw trailing header block received from the peer.
+	 * @param array<string, string> $value The received trailers.
+	 * @since 1.6.0
+	 */
+	protected function setReceivedTrailersDirect(array $value): void
+	{
+		$this->_receivedTrailers = $value;
+	}
+
+	/**
+	 * Returns the raw latest informational response received from the peer.
+	 * @return array<string, string> The 1xx response headers.
+	 * @since 1.6.0
+	 */
+	protected function getInformationalHeadersDirect(): array
+	{
+		return $this->_informationalHeaders;
+	}
+
+	/**
+	 * Sets the raw latest informational response received from the peer.
+	 * @param array<string, string> $value The 1xx response headers.
+	 * @since 1.6.0
+	 */
+	protected function setInformationalHeadersDirect(array $value): void
+	{
+		$this->_informationalHeaders = $value;
+	}
+
 	// =========================================================================
 	// Properties
 	// =========================================================================
@@ -542,7 +621,10 @@ class TH2Stream extends TComponent implements StreamInterface
 	}
 
 	/**
-	 * Returns the stream's headers.
+	 * Returns the stream's header section: the request headers, and on a client stream the final
+	 * response headers merged over them.  Trailers ({@see getTrailers()}) and informational
+	 * responses ({@see getInformationalHeaders()}) are kept apart.  A field received more than once
+	 * holds its values joined ({@see getHeaderValues()} keeps them separate).
 	 * @return array<string, string> The stream's headers, including pseudo-headers.
 	 */
 	public function getHeaders(): array
@@ -551,13 +633,69 @@ class TH2Stream extends TComponent implements StreamInterface
 	}
 
 	/**
-	 * Returns a single header value (pseudo-headers included), or null when absent.
+	 * Returns a single header value (pseudo-headers included), or null when absent.  A field
+	 * received more than once returns its values joined: `cookie` with `; `, any other with `, `.
 	 * @param string $name The header name (e.g. ':method', ':protocol').
 	 * @return ?string The header value, or null.
 	 */
 	public function getHeader(string $name): ?string
 	{
 		return $this->getHeadersDirect()[$name] ?? null;
+	}
+
+	/**
+	 * Returns every value of a header field of the header section, in the order received.  A field
+	 * received more than once keeps each value apart: `set-cookie` cannot be combined into one line
+	 * (RFC 9110 §5.3), so read it here.  A field present once yields one value, an absent one none.
+	 * @param string $name The lowercase header name.
+	 * @return list<string> The values.
+	 * @since 1.6.0
+	 */
+	public function getHeaderValues(string $name): array
+	{
+		$values = $this->getHeaderValuesDirect()[$name] ?? null;
+		if ($values !== null) {
+			return $values;
+		}
+		$value = $this->getHeader($name);
+		return $value === null ? [] : [$value];
+	}
+
+	/**
+	 * Returns the trailing header block the peer sent after the body: request trailers on a server
+	 * stream, response trailers on a client stream.  Empty until it arrives
+	 * ({@see TH2Session::onTrailers}).  Trailers never replace a field of {@see getHeaders()}
+	 * (RFC 9110 §6.5.1).
+	 * @return array<string, string> The received trailers.
+	 * @since 1.6.0
+	 */
+	public function getTrailers(): array
+	{
+		return $this->getReceivedTrailersDirect();
+	}
+
+	/**
+	 * Returns a single received trailer value, or null when absent.
+	 * @param string $name The lowercase trailer name (e.g. 'grpc-status').
+	 * @return ?string The trailer value, or null.
+	 * @since 1.6.0
+	 */
+	public function getTrailer(string $name): ?string
+	{
+		return $this->getReceivedTrailersDirect()[$name] ?? null;
+	}
+
+	/**
+	 * Returns the latest informational (1xx) response a client stream received, `:status` included,
+	 * as {@see TH2Session::onInformationalResponse} reports it.  Each 1xx response replaces the one
+	 * before; none is merged into {@see getHeaders()}, since 1xx fields do not belong to the final
+	 * response (RFC 9110 §15.2).  Empty when none arrived.
+	 * @return array<string, string> The 1xx response headers.
+	 * @since 1.6.0
+	 */
+	public function getInformationalHeaders(): array
+	{
+		return $this->getInformationalHeadersDirect();
 	}
 
 	/**
@@ -576,8 +714,10 @@ class TH2Stream extends TComponent implements StreamInterface
 	/**
 	 * Returns the queued outgoing byte count above which {@see writeAsync()} waits.  Null means the
 	 * peer's remaining flow-control window for the stream
-	 * ({@see TH2Session::getStreamRemoteWindowSize()}), so the queue holds what the peer can accept.
-	 * @return ?int The mark in bytes, or null for the peer's window.
+	 * ({@see TH2Session::getStreamRemoteWindowSize()}), capped at
+	 * {@see DEFAULT_WRITE_HIGH_WATER_MARK}: the queue holds what the peer can accept, and a peer that
+	 * grants a large window and never reads cannot make it grow.
+	 * @return ?int The mark in bytes, or null for the peer's window capped at the default.
 	 * @since 1.3.0
 	 */
 	public function getWriteHighWaterMark(): ?int
@@ -588,7 +728,7 @@ class TH2Stream extends TComponent implements StreamInterface
 	/**
 	 * Sets the queued outgoing byte count above which {@see writeAsync()} waits.  A negative value
 	 * is treated as zero.
-	 * @param ?int $value The mark in bytes, or null for the peer's window.
+	 * @param ?int $value The mark in bytes, or null for the peer's window capped at the default.
 	 * @since 1.3.0
 	 */
 	public function setWriteHighWaterMark(?int $value): void
@@ -909,10 +1049,13 @@ class TH2Stream extends TComponent implements StreamInterface
 	 * pseudo-headers (no `:status`).  Call after {@see write()}ing the body, instead of
 	 * {@see markLocalClosed()}.  The trailers are submitted by the data provider once the body has
 	 * drained, as nghttp2 requires.  A fiber waiting in {@see writeAsync()} is woken, as
-	 * {@see markLocalClosed()} wakes it.
+	 * {@see markLocalClosed()} wakes it.  The fields are validated here
+	 * ({@see TH2Session::normalizeHeaders()}), so an invalid one throws before anything changes.
 	 * @param array<string, string> $headers The trailing header name => value pairs.
 	 * @throws \RuntimeException When this side already finished (closed, detached, or local-closed):
 	 *   the body has ended, so nothing can carry the trailers.
+	 * @throws THttp2Exception When a name repeats or is not valid, a value is not valid, or a field is
+	 *   a pseudo-header (since 1.6.0).
 	 * @since 1.0.0
 	 */
 	public function sendTrailers(array $headers): void
@@ -920,7 +1063,7 @@ class TH2Stream extends TComponent implements StreamInterface
 		if ($this->getDetachedDirect() || $this->getLocalClosedDirect()) {
 			throw new \RuntimeException('Cannot send trailers on an HTTP/2 stream whose local side is closed.');
 		}
-		$this->setTrailersDirect($headers);
+		$this->setTrailersDirect(TH2Session::normalizeHeaders($headers, true));
 		$this->setTrailersPendingDirect(true);
 		$this->setLocalClosedDirect(true);
 		$this->wakeWaiter(self::WAIT_WRITE);
@@ -937,16 +1080,60 @@ class TH2Stream extends TComponent implements StreamInterface
 	}
 
 	/**
-	 * Merges additional headers into the stream (e.g. response headers on the client side); a name
-	 * already present takes the new value.  Keys are kept as given, so a digit-only field name such
-	 * as `123` survives (PHP stores it as an integer key).  Wakes a waiting {@see awaitResponse()},
-	 * which checks whether the merged block is the final response.
+	 * Merges additional headers into the stream's header section (the final response headers on
+	 * the client side); a name already present takes the new value, and its separate values
+	 * ({@see getHeaderValues()}) are dropped.  Keys are kept as given, so a digit-only field name
+	 * such as `123` survives (PHP stores it as an integer key).  Wakes a waiting
+	 * {@see awaitResponse()}, which checks whether the merged block is the final response.  The
+	 * session passes trailers to {@see pushTrailers()} and 1xx responses to
+	 * {@see pushInformationalHeaders()} instead.
 	 * @param array<string, string> $headers The headers to merge.
 	 */
 	public function mergeHeaders(array $headers): void
 	{
 		$this->setHeadersDirect(array_replace($this->getHeadersDirect(), $headers));
+		$values = $this->getHeaderValuesDirect();
+		if ($values !== []) {
+			$this->setHeaderValuesDirect(array_diff_key($values, $headers));
+		}
 		$this->wakeWaiter(self::WAIT_RESPONSE);
+	}
+
+	/**
+	 * Records the separate values of header fields received more than once in the block just
+	 * merged, for {@see getHeaderValues()}.  Called by {@see TH2Session} after the block's joined
+	 * values are in the headers.
+	 * @param array<string, list<string>> $values The values by field name.
+	 * @since 1.6.0
+	 */
+	public function mergeHeaderValues(array $values): void
+	{
+		if ($values !== []) {
+			$this->setHeaderValuesDirect(array_replace($this->getHeaderValuesDirect(), $values));
+		}
+	}
+
+	/**
+	 * Records the trailing header block the peer sent ({@see getTrailers()}).  Called by
+	 * {@see TH2Session}; the header section is left as it is.
+	 * @param array<string, string> $headers The received trailers.
+	 * @since 1.6.0
+	 */
+	public function pushTrailers(array $headers): void
+	{
+		$this->setReceivedTrailersDirect($headers);
+	}
+
+	/**
+	 * Records an informational (1xx) response the peer sent ({@see getInformationalHeaders()}),
+	 * replacing the one before.  Called by {@see TH2Session}; the header section is left as it is,
+	 * so a waiting {@see awaitResponse()} keeps waiting.
+	 * @param array<string, string> $headers The 1xx response headers.
+	 * @since 1.6.0
+	 */
+	public function pushInformationalHeaders(array $headers): void
+	{
+		$this->setInformationalHeadersDirect($headers);
 	}
 
 	// =========================================================================
@@ -1062,7 +1249,8 @@ class TH2Stream extends TComponent implements StreamInterface
 
 	/**
 	 * Returns the high-water mark in effect: the set mark, else the peer's remaining flow-control
-	 * window for the stream (zero once the session is closed or nghttp2 no longer has the stream).
+	 * window for the stream capped at {@see DEFAULT_WRITE_HIGH_WATER_MARK} (zero once the session is
+	 * closed or nghttp2 no longer has the stream).
 	 * @return int The mark in bytes.
 	 * @since 1.3.0
 	 */
@@ -1073,10 +1261,11 @@ class TH2Stream extends TComponent implements StreamInterface
 			return $mark;
 		}
 		try {
-			return max(0, $this->getSessionDirect()->getStreamRemoteWindowSize($this->getStreamIdDirect()));
+			$window = $this->getSessionDirect()->getStreamRemoteWindowSize($this->getStreamIdDirect());
 		} catch (THttp2Exception $e) {
 			return 0;
 		}
+		return max(0, min($window, self::DEFAULT_WRITE_HIGH_WATER_MARK));
 	}
 
 	// =========================================================================

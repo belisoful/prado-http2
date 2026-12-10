@@ -467,7 +467,7 @@ class TH2SessionTest extends PHPUnit\Framework\TestCase
 
 		$sequence = [];
 		$client->attachEventHandler('onInformationalResponse', function ($s, $stream) use (&$sequence) {
-			$sequence[] = 'info:' . $stream->getHeader(':status');
+			$sequence[] = 'info:' . ($stream->getInformationalHeaders()[':status'] ?? '');
 		});
 		$client->attachEventHandler('onResponse', function ($s, $stream) use (&$sequence) {
 			$sequence[] = 'final:' . $stream->getHeader(':status');
@@ -510,7 +510,7 @@ class TH2SessionTest extends PHPUnit\Framework\TestCase
 		});
 		$client->attachEventHandler('onTrailers', function ($s, $stream) use (&$sawTrailers, &$trailerStatus) {
 			$sawTrailers = true;
-			$trailerStatus = $stream->getHeader('grpc-status');
+			$trailerStatus = $stream->getTrailer('grpc-status');
 		});
 
 		$request = $client->request([':method' => 'POST', ':scheme' => 'http', ':authority' => 'h', ':path' => '/rpc']);
@@ -523,7 +523,7 @@ class TH2SessionTest extends PHPUnit\Framework\TestCase
 		self::assertTrue($sawResponse, 'The final response headers arrived.');
 		self::assertSame('payload', $body, 'The body arrived before the trailers.');
 		self::assertTrue($sawTrailers, 'The trailing header block raised onTrailers.');
-		self::assertSame('0', $trailerStatus, 'The trailer value merged into the stream headers.');
+		self::assertSame('0', $trailerStatus, 'The trailer value is in the received trailers.');
 		$server->close();
 		$client->close();
 	}
@@ -637,7 +637,7 @@ class TH2SessionTest extends PHPUnit\Framework\TestCase
 	{
 		// RFC 9113 forbids connection-specific headers in HTTP/2; the server reports a session error.
 		$server = new TH2Session(true);
-		$client = new TH2Session(false);
+		$client = $this->unvalidatedClient();
 		$server->submitSettings([]);
 		$client->submitSettings([]);
 
@@ -774,7 +774,7 @@ class TH2SessionTest extends PHPUnit\Framework\TestCase
 			$body .= $stream->getContents();
 		});
 		$server->attachEventHandler('onTrailers', function ($s, $stream) use (&$trailer, &$eofOnTrailers) {
-			$trailer = $stream->getHeader('x-checksum');
+			$trailer = $stream->getTrailer('x-checksum');
 			$eofOnTrailers = $stream->eof();
 		});
 
@@ -788,7 +788,7 @@ class TH2SessionTest extends PHPUnit\Framework\TestCase
 
 		self::assertSame(1, $requests, 'The trailing HEADERS did not raise a second onRequest.');
 		self::assertSame('payload', $body, 'The body arrived before the trailers.');
-		self::assertSame('abc123', $trailer, 'The server merged the request trailers into the stream headers.');
+		self::assertSame('abc123', $trailer, 'The server received the request trailers.');
 		self::assertTrue($eofOnTrailers, 'The trailers carried END_STREAM.');
 		$server->close();
 		$client->close();
@@ -975,7 +975,10 @@ class TH2SessionTest extends PHPUnit\Framework\TestCase
 			$server->respond($stream, [':status' => '200']);
 			if ($requests === 1) {
 				$stream->write('body');
-				$stream->sendTrailers(['X-Dup' => '1', 'x-dup' => '2']);   // normalizeHeaders() throws inside the provider
+				$stream->sendTrailers(['x-ok' => '1']);
+				// sendTrailers() validates at once; an invalid block placed behind it makes
+				// normalizeHeaders() throw inside the provider.
+				(new \ReflectionProperty(TH2Stream::class, '_trailers'))->setValue($stream, ['X-Dup' => '1', 'x-dup' => '2']);
 			} else {
 				$stream->markLocalClosed();
 			}
@@ -1203,7 +1206,7 @@ class TH2SessionTest extends PHPUnit\Framework\TestCase
 				return $this->getPendingHeadersDirect();
 			}
 		};
-		$client = new TH2Session(false);
+		$client = $this->unvalidatedClient();
 		$server->submitSettings([]);
 		$client->submitSettings([]);
 		$client->request([':method' => 'GET', ':scheme' => 'http', ':authority' => 'h', ':path' => '/', 'connection' => 'keep-alive']);
@@ -1216,6 +1219,20 @@ class TH2SessionTest extends PHPUnit\Framework\TestCase
 		self::assertSame([], $server->pendingHeaderBlocks(), 'No header block lingers for the reset stream.');
 		$server->close();
 		$client->close();
+	}
+
+	/**
+	 * @return TH2Session A client session that sends header fields as given (lowercased, no
+	 *   validation), to stand in for a peer that sends what HTTP/2 forbids.
+	 */
+	private function unvalidatedClient(): TH2Session
+	{
+		return new class (false) extends TH2Session {
+			public static function normalizeHeaders(array $headers, bool $trailers = false): array
+			{
+				return array_change_key_case($headers, CASE_LOWER);
+			}
+		};
 	}
 
 	/**
@@ -1742,7 +1759,7 @@ class TH2SessionTest extends PHPUnit\Framework\TestCase
 			while (($bytes = $clientStream->readAsync(1024)) !== '') {
 				$body .= $bytes;
 			}
-			return [$headers[':status'], $headers['content-type'], $headers['link'], $body];
+			return [$headers[':status'], $headers['content-type'], $headers['link'] ?? null, $body];
 		});
 		self::assertFalse($future->isComplete());
 
@@ -1750,14 +1767,15 @@ class TH2SessionTest extends PHPUnit\Framework\TestCase
 		$client->receive($server->send());                     // 103: an informational response
 		TAsync::sleep(0.001);                                  // the loop resumes the fiber, which keeps waiting
 		self::assertFalse($future->isComplete(), 'A 1xx response keeps the fiber waiting.');
-		self::assertSame('103', $clientStream->getHeader(':status'));
+		self::assertSame('103', $clientStream->getInformationalHeaders()[':status']);
+		self::assertNull($clientStream->getHeader(':status'), 'A 1xx response stays out of the header section.');
 		self::assertFalse($clientStream->hasFinalResponse());
 
 		$server->respond($serverStream, [':status' => '200', 'content-type' => 'text/plain']);
 		$serverStream->write('pong');
 		$serverStream->markLocalClosed();
 		$client->receive($server->send());
-		self::assertSame(['200', 'text/plain', '</style.css>; rel=preload', 'pong'], $future->await());
+		self::assertSame(['200', 'text/plain', null, 'pong'], $future->await(), 'The 103 link field is not a field of the final response.');
 	}
 
 	public function testAwaitResponseThrowsWhenTheServerResetsTheStream()
@@ -3143,7 +3161,7 @@ class TH2SessionTest extends PHPUnit\Framework\TestCase
 		});
 		$trailer = null;
 		$client->attachEventHandler('onTrailers', function ($s, $stream) use (&$trailer) {
-			$trailer = $stream->getHeader('grpc-status');
+			$trailer = $stream->getTrailer('grpc-status');
 		});
 		$request = $client->request([':method' => 'POST', ':scheme' => 'http', ':authority' => 'h', ':path' => '/rpc']);
 		$id = $request->getStreamId();
@@ -3342,7 +3360,7 @@ class TH2SessionTest extends PHPUnit\Framework\TestCase
 		$trailer = null;
 		$closed = 0;
 		$client->attachEventHandler('onTrailers', function ($s, $stream) use (&$trailer) {
-			$trailer = $stream->getHeader('grpc-status');
+			$trailer = $stream->getTrailer('grpc-status');
 		});
 		$client->attachEventHandler('onClose', function () use (&$closed) {
 			$closed++;
@@ -3380,7 +3398,7 @@ class TH2SessionTest extends PHPUnit\Framework\TestCase
 		});
 		$sequence = [];
 		$client->attachEventHandler('onInformationalResponse', function ($s, $stream) use (&$sequence) {
-			$sequence[] = 'info:' . $stream->getHeader(':status');
+			$sequence[] = 'info:' . ($stream->getInformationalHeaders()[':status'] ?? '');
 		});
 		$client->attachEventHandler('onResponse', function ($s, $stream) use (&$sequence) {
 			$sequence[] = 'final:' . $stream->getHeader(':status');
@@ -3506,6 +3524,489 @@ class TH2SessionTest extends PHPUnit\Framework\TestCase
 			$server->close();
 			$client->close();
 		}
+	}
+
+	public function testPumpEndsAPingFloodFromAPeerThatNeverReads()
+	{
+		// A peer that sends PINGs and never reads: the pump holds at most about 64 KiB of ACKs, the
+		// rest wait in nghttp2's queue, and nghttp2's flood guard ends the session.  The pump used to
+		// drain every ACK into its own buffer, which grew with the input until memory ran out.
+		$this->requirePump();
+		[$serverSocket, $clientSocket] = TSocketStream::pair();
+		$transport = new TAsyncStream($serverSocket);
+		$server = new class (true) extends TH2Session {
+			public function unsentLength(): int
+			{
+				return strlen($this->getUnsentOutputDirect());
+			}
+		};
+		$server->submitSettings([]);
+		$pump = TAsync::run(function () use ($server, $transport) {
+			try {
+				$server->pump($transport, new TCancellationToken(20.0));
+				return 'returned';
+			} catch (\Throwable $e) {
+				return $e;
+			} finally {
+				$transport->close();                           // the attacker's next write fails
+			}
+		});
+		$attacker = new TAsyncStream($clientSocket);
+		$flood = str_repeat($this->rawFrame(TNgHttp2::FRAME_PING, 0, 0, 'abcdefgh'), 1000);
+		$sent = 0;
+		try {
+			$attacker->write($this->rawClientPreface());
+			for ($i = 0; $i < 30 && !$pump->isComplete(); $i++) {   // up to 30,000 PINGs, 510 KB
+				$sent += $attacker->write($flood);
+			}
+		} catch (\Exception $e) {
+			// the server closed the connection
+		}
+		$result = $pump->await();
+		self::assertInstanceOf(THttp2Exception::class, $result, 'The pump ended with nghttp2\'s flood error.');
+		self::assertStringContainsString('Flooding', $result->getMessage());
+		self::assertLessThan(30 * strlen($flood), $sent, 'The flood was stopped before the attacker finished.');
+		self::assertLessThanOrEqual(65536 + 16384, $server->unsentLength(), 'The held output stayed bounded.');
+		$server->close();
+		$attacker->close();
+	}
+
+	public function testPumpLeavesStreamDataQueuedWhileThePeerDoesNotRead()
+	{
+		// A peer that grants the largest window and never reads: the pump holds about 64 KiB and the
+		// rest of the body stays in the stream's queue, where writeAsync() sees it.
+		$this->requirePump();
+		[$serverSocket, $clientSocket] = TSocketStream::pair();
+		$transport = new TAsyncStream($serverSocket);
+		$server = new class (true) extends TH2Session {
+			public function unsentLength(): int
+			{
+				return strlen($this->getUnsentOutputDirect());
+			}
+		};
+		$server->submitSettings([]);
+		$serverStream = null;
+		$server->attachEventHandler('onRequest', function ($s, $stream) use ($server, &$serverStream) {
+			$serverStream = $stream;
+			$server->respond($stream, [':status' => '200']);
+			$stream->write(str_repeat('R', 4 * 1048576));
+		});
+		$token = new TCancellationToken();
+		$pump = TAsync::run(fn () => $server->pump($transport, $token));
+		$clientSocket->write($this->rawClientPreface()
+			. $this->rawFrame(TNgHttp2::FRAME_SETTINGS, 0, 0, pack('nN', TNgHttp2::SETTINGS_INITIAL_WINDOW_SIZE, 0x7FFFFFFF))
+			. $this->rawFrame(TNgHttp2::FRAME_WINDOW_UPDATE, 0, 0, pack('N', 0x7FFFFFFF - 65535))
+			. $this->rawRequests([1]));
+		TAsync::sleep(0.2);
+		self::assertNotNull($serverStream);
+		self::assertGreaterThan(3 * 1048576, $serverStream->getOutgoingLength(), 'The body waits in the stream.');
+		self::assertTrue($server->getStreamRemoteWindowSize(1) > 3 * 1048576, 'The peer window was not the limit.');
+		$token->cancel();
+		try {
+			$pump->await();
+		} catch (TCancelledException $e) {
+		}
+		self::assertLessThanOrEqual(65536 + 16384, $server->unsentLength(), 'The held output stayed bounded.');
+		$server->close();
+		$transport->close();
+		$clientSocket->close();
+	}
+
+	public function testPumpMovesALargeBodyToAPeerThatReads()
+	{
+		// The held limit paces the output: a body far larger than it still arrives in full and in order.
+		$this->requirePump();
+		[$serverSocket, $clientSocket] = TSocketStream::pair();
+		$serverTransport = new TAsyncStream($serverSocket);
+		$clientTransport = new TAsyncStream($clientSocket);
+		$server = new TH2Session(true);
+		$client = new TH2Session(false);
+		$server->submitSettings([TNgHttp2::SETTINGS_INITIAL_WINDOW_SIZE => 1048576]);
+		$client->submitSettings([TNgHttp2::SETTINGS_INITIAL_WINDOW_SIZE => 1048576]);
+		$body = str_repeat('0123456789abcdef', 65536);         // 1 MiB
+		$server->attachEventHandler('onRequest', function ($s, $stream) use ($server, $body) {
+			$server->respond($stream, [':status' => '200']);
+			$stream->write($body);
+			$stream->markLocalClosed();
+		});
+		$received = '';
+		$client->attachEventHandler('onData', function ($s, $stream) use (&$received) {
+			$received .= $stream->getContents();
+		});
+		$client->attachEventHandler('onClose', function () use ($client) {
+			$client->goaway();
+		});
+		$token = new TCancellationToken(10.0);
+		$serverPump = TAsync::run(fn () => $server->pump($serverTransport, $token));
+		$request = $client->request([':method' => 'GET', ':scheme' => 'http', ':authority' => 'h', ':path' => '/'], true);
+		$clientPump = TAsync::run(fn () => $client->pump($clientTransport, $token));
+		while (!$request->eof() && !$token->isCancelled()) {
+			TAsync::sleep(0.01);
+		}
+		self::assertSame(strlen($body), strlen($received));
+		self::assertSame($body, $received, 'Every byte arrived once, in order.');
+		$token->cancel();
+		foreach ([$serverPump, $clientPump] as $pump) {
+			try {
+				$pump->await();
+			} catch (TCancelledException $e) {
+			}
+		}
+		$server->close();
+		$client->close();
+		$serverTransport->close();
+		$clientTransport->close();
+	}
+
+	public function testIncomingBufferLimitResetsTheStreamThatPassesIt()
+	{
+		$options = new TH2Options();
+		$options->setMaxIncomingBufferSize(100000);
+		$server = new TH2Session(true, $options);
+		$client = new TH2Session(false);
+		$server->submitSettings([]);
+		$client->submitSettings([]);
+		self::assertSame(100000, $server->getMaxIncomingBufferSize());
+		$serverStream = null;
+		$server->attachEventHandler('onRequest', function ($s, $stream) use (&$serverStream) {
+			$serverStream = $stream;                           // the body is never read
+		});
+		$invalid = [];
+		$server->attachEventHandler('onInvalidFrame', function ($s, $info) use (&$invalid) {
+			$invalid[] = $info;
+		});
+		$clientClosed = false;
+		$client->attachEventHandler('onClose', function () use (&$clientClosed) {
+			$clientClosed = true;
+		});
+		$request = $client->request([':method' => 'POST', ':scheme' => 'http', ':authority' => 'h', ':path' => '/upload']);
+		$request->write(str_repeat('u', 300000));
+		$request->markLocalClosed();
+		$wire = '';
+		for ($i = 0; $i < 12; $i++) {
+			$server->receive($client->send());
+			$out = $server->send();
+			$wire .= $out;
+			$client->receive($out);
+		}
+		self::assertNotNull($serverStream);
+		self::assertLessThanOrEqual(100000, $serverStream->getIncomingLength(), 'The buffer stopped at the limit.');
+		self::assertCount(1, $invalid, 'onInvalidFrame was raised once.');
+		self::assertSame(['type' => TNgHttp2::FRAME_DATA, 'streamId' => 1, 'flags' => 0, 'error' => TNgHttp2::ERR_FLOW_CONTROL], $invalid[0]);
+		$resets = array_values(array_filter($this->frames($wire), fn ($frame) => $frame['type'] === TNgHttp2::FRAME_RST_STREAM));
+		self::assertCount(1, $resets, 'One RST_STREAM.');
+		self::assertSame(pack('N', TNgHttp2::ENHANCE_YOUR_CALM), $resets[0]['payload']);
+		self::assertTrue($clientClosed, 'The client saw the reset.');
+		self::assertNull($server->getStream(1), 'The server forgot the stream.');
+		$buffered = $serverStream->getIncomingLength();
+		self::assertGreaterThan(0, $buffered);
+		self::assertSame($buffered, strlen($serverStream->getContents()), 'The bytes received before the limit stay readable.');
+
+		// The session serves the next request.
+		$second = $client->request([':method' => 'GET', ':scheme' => 'http', ':authority' => 'h', ':path' => '/'], true);
+		$server->attachEventHandler('onRequest', function ($s, $stream) use ($server) {
+			$server->respond($stream, [':status' => '204'], true);
+		});
+		$this->pump($server, $client);
+		self::assertSame('204', $second->getHeader(':status'));
+		$server->close();
+		$client->close();
+	}
+
+	public function testIncomingBufferLimitDefaultsAndTurnsOff()
+	{
+		self::assertSame(16777216, TH2Session::DEFAULT_MAX_INCOMING_BUFFER_SIZE);
+		$server = new TH2Session(true);
+		self::assertSame(TH2Session::DEFAULT_MAX_INCOMING_BUFFER_SIZE, $server->getMaxIncomingBufferSize());
+		$server->close();
+
+		$options = new TH2Options();
+		$options->setMaxIncomingBufferSize(0);
+		$server = new TH2Session(true, $options);
+		$client = new TH2Session(false);
+		$server->submitSettings([]);
+		$client->submitSettings([]);
+		self::assertSame(0, $server->getMaxIncomingBufferSize());
+		$serverStream = null;
+		$server->attachEventHandler('onRequest', function ($s, $stream) use (&$serverStream) {
+			$serverStream = $stream;
+		});
+		$request = $client->request([':method' => 'POST', ':scheme' => 'http', ':authority' => 'h', ':path' => '/']);
+		$request->write(str_repeat('u', 300000));
+		$request->markLocalClosed();
+		$this->pump($server, $client, 12);
+		self::assertSame(300000, $serverStream->getIncomingLength(), 'With no limit the whole body is buffered.');
+		self::assertTrue($serverStream->isRemoteClosed());
+		$server->close();
+		$client->close();
+	}
+
+	public function testIncomingBufferLimitCountsEveryStream()
+	{
+		$options = new TH2Options();
+		$options->setMaxIncomingBufferSize(50000);
+		$server = new TH2Session(true, $options);
+		$client = new TH2Session(false);
+		$server->submitSettings([]);
+		$client->submitSettings([]);
+		$streams = [];
+		$server->attachEventHandler('onRequest', function ($s, $stream) use (&$streams) {
+			$streams[$stream->getStreamId()] = $stream;
+		});
+		$first = $client->request([':method' => 'POST', ':scheme' => 'http', ':authority' => 'h', ':path' => '/1']);
+		$first->write(str_repeat('a', 40000));
+		$this->pump($server, $client);
+		$second = $client->request([':method' => 'POST', ':scheme' => 'http', ':authority' => 'h', ':path' => '/2']);
+		$second->write(str_repeat('b', 20000));
+		$this->pump($server, $client);
+		self::assertSame(40000, $streams[1]->getIncomingLength(), 'The first stream is under the limit.');
+		self::assertNull($server->getStream(3), 'The stream that passed the limit was reset.');
+		self::assertNotNull($server->getStream(1));
+		$streams[1]->getContents();                             // reading frees room
+		$third = $client->request([':method' => 'POST', ':scheme' => 'http', ':authority' => 'h', ':path' => '/3']);
+		$third->write(str_repeat('c', 20000));
+		$this->pump($server, $client);
+		self::assertSame(20000, $streams[5]->getIncomingLength());
+		$server->close();
+		$client->close();
+	}
+
+	public function testInformationalResponsesStayApartFromTheFinalResponse()
+	{
+		[$server, $client] = $this->newPair();
+		$server->attachEventHandler('onRequest', function ($s, $stream) use ($server) {
+			$server->respond($stream, [':status' => '103', 'link' => '</a.css>; rel=preload', 'set-cookie' => 'from103=1']);
+			$server->respond($stream, [':status' => '103', 'x-early' => 'second']);
+			$server->respond($stream, [':status' => '200', 'content-type' => 'text/plain'], true);
+		});
+		$seen = [];
+		$client->attachEventHandler('onInformationalResponse', function ($s, $stream) use (&$seen) {
+			$seen[] = ['info', $stream->getInformationalHeaders(), $stream->getHeader(':status')];
+		});
+		$client->attachEventHandler('onResponse', function ($s, $stream) use (&$seen) {
+			$seen[] = ['final', $stream->getHeaders(), $stream->getInformationalHeaders()];
+		});
+		$request = $client->request([':method' => 'GET', ':scheme' => 'http', ':authority' => 'h', ':path' => '/'], true);
+		$this->pump($server, $client);
+		self::assertSame([
+			['info', [':status' => '103', 'link' => '</a.css>; rel=preload', 'set-cookie' => 'from103=1'], null],
+			['info', [':status' => '103', 'x-early' => 'second'], null],
+			['final', [':method' => 'GET', ':scheme' => 'http', ':authority' => 'h', ':path' => '/', ':status' => '200', 'content-type' => 'text/plain'], [':status' => '103', 'x-early' => 'second']],
+		], $seen, 'Each 1xx is reported alone, and no 1xx field reaches the final response.');
+		self::assertNull($request->getHeader('set-cookie'));
+		$server->close();
+		$client->close();
+	}
+
+	public function testManyInformationalResponsesDoNotAccumulate()
+	{
+		[$server, $client] = $this->newPair();
+		$serverStream = null;
+		$server->attachEventHandler('onRequest', function ($s, $stream) use (&$serverStream) {
+			$serverStream = $stream;
+		});
+		$informational = 0;
+		$client->attachEventHandler('onInformationalResponse', function () use (&$informational) {
+			$informational++;
+		});
+		$request = $client->request([':method' => 'GET', ':scheme' => 'http', ':authority' => 'h', ':path' => '/'], true);
+		$this->pump($server, $client, 2);
+		for ($block = 0; $block < 50; $block++) {
+			$fields = [':status' => '103'];
+			for ($f = 0; $f < 100; $f++) {
+				$fields["x-b$block-f$f"] = str_repeat('v', 20);
+			}
+			$server->respond($serverStream, $fields);
+			$this->pump($server, $client, 1);
+		}
+		self::assertSame(50, $informational);
+		self::assertCount(101, $request->getInformationalHeaders(), 'Only the latest 1xx block is kept.');
+		self::assertArrayHasKey('x-b49-f0', $request->getInformationalHeaders());
+		self::assertCount(4, $request->getHeaders(), 'The header section holds the request alone.');
+		$server->close();
+		$client->close();
+	}
+
+	public function testRequestTrailersNeverReplaceRequestHeaders()
+	{
+		[$server, $client] = $this->newPair();
+		$seen = [];
+		$server->attachEventHandler('onRequest', function ($s, $stream) use (&$seen) {
+			$seen['request'] = [$stream->getHeader('authorization'), $stream->getHeader('content-type'), $stream->getHeader('x-user')];
+		});
+		$server->attachEventHandler('onTrailers', function ($s, $stream) use (&$seen) {
+			$seen['afterTrailers'] = [$stream->getHeader('authorization'), $stream->getHeader('content-type'), $stream->getHeader('x-user')];
+			$seen['trailers'] = $stream->getTrailers();
+		});
+		$request = $client->request([':method' => 'POST', ':scheme' => 'http', ':authority' => 'h', ':path' => '/', 'authorization' => 'Bearer good', 'content-type' => 'text/plain', 'x-user' => 'alice']);
+		$request->write('body');
+		$request->sendTrailers(['authorization' => 'Bearer evil', 'content-type' => 'application/x-evil', 'x-user' => 'mallory', 'x-checksum' => 'abc']);
+		$this->pump($server, $client);
+		self::assertSame(['Bearer good', 'text/plain', 'alice'], $seen['request']);
+		self::assertSame($seen['request'], $seen['afterTrailers'], 'The trailers replaced no request header.');
+		self::assertSame(['authorization' => 'Bearer evil', 'content-type' => 'application/x-evil', 'x-user' => 'mallory', 'x-checksum' => 'abc'], $seen['trailers']);
+		$server->close();
+		$client->close();
+	}
+
+	public function testResponseTrailersStayApartOnTheClient()
+	{
+		[$server, $client] = $this->newPair();
+		$server->attachEventHandler('onRequest', function ($s, $stream) use ($server) {
+			$server->respond($stream, [':status' => '200', 'content-type' => 'application/grpc']);
+			$stream->write('payload');
+			$stream->sendTrailers(['grpc-status' => '0', 'content-type' => 'text/evil']);
+		});
+		$request = $client->request([':method' => 'POST', ':scheme' => 'http', ':authority' => 'h', ':path' => '/rpc'], true);
+		$this->pump($server, $client);
+		self::assertSame('application/grpc', $request->getHeader('content-type'));
+		self::assertNull($request->getHeader('grpc-status'));
+		self::assertSame(['grpc-status' => '0', 'content-type' => 'text/evil'], $request->getTrailers());
+		self::assertSame('payload', $request->getContents());
+		$server->close();
+		$client->close();
+	}
+
+	public function testRepeatedSetCookieKeepsEachValue()
+	{
+		// Only a raw nghttp2 server can send a repeated field.
+		$client = new TH2Session(false);
+		$client->submitSettings([]);
+		$request = $client->request([':method' => 'GET', ':scheme' => 'http', ':authority' => 'h', ':path' => '/'], true);
+		$ffi = TNgHttp2::ffi();
+		$cbs = $ffi->new('nghttp2_session_callbacks*');
+		$ffi->nghttp2_session_callbacks_new(\FFI::addr($cbs));
+		$raw = $ffi->new('nghttp2_session*');
+		$ffi->nghttp2_session_server_new(\FFI::addr($raw), $cbs, null);
+		$ffi->nghttp2_submit_settings($raw, 0, null, 0);
+		$this->rawFeed($ffi, $raw, $client->send());
+		$keep = [];
+		$pairs = [[':status', '200'], ['set-cookie', 'a=1; Expires=Wed, 21 Oct 2026 07:28:00 GMT'], ['set-cookie', 'b=2; Path=/'], ['x-tag', 'one'], ['x-tag', 'two'], ['cookie', 'c=3'], ['cookie', 'd=4']];
+		self::assertSame(0, $ffi->nghttp2_submit_response2($raw, 1, $this->rawNv($ffi, $pairs, $keep), count($pairs), null));
+		$client->receive($this->rawDrain($ffi, $raw));
+		$ffi->nghttp2_session_del($raw);
+		$ffi->nghttp2_session_callbacks_del($cbs);
+
+		self::assertSame(['a=1; Expires=Wed, 21 Oct 2026 07:28:00 GMT', 'b=2; Path=/'], $request->getHeaderValues('set-cookie'));
+		self::assertSame('a=1; Expires=Wed, 21 Oct 2026 07:28:00 GMT, b=2; Path=/', $request->getHeader('set-cookie'), 'getHeader() keeps the joined form.');
+		self::assertSame(['one', 'two'], $request->getHeaderValues('x-tag'));
+		self::assertSame(['c=3', 'd=4'], $request->getHeaderValues('cookie'));
+		self::assertSame('c=3; d=4', $request->getHeader('cookie'));
+		self::assertSame(['200'], $request->getHeaderValues(':status'));
+		self::assertSame(['GET'], $request->getHeaderValues(':method'), 'A request field is one value.');
+		$client->close();
+	}
+
+	public function testRepeatedRequestFieldsKeepEachValueOnTheServer()
+	{
+		$server = new TH2Session(true);
+		$server->submitSettings([]);
+		$values = null;
+		$server->attachEventHandler('onRequest', function ($s, $stream) use (&$values) {
+			$values = [$stream->getHeaderValues('x-tag'), $stream->getHeaderValues('accept')];
+		});
+		$ffi = TNgHttp2::ffi();
+		$cbs = $ffi->new('nghttp2_session_callbacks*');
+		$ffi->nghttp2_session_callbacks_new(\FFI::addr($cbs));
+		$raw = $ffi->new('nghttp2_session*');
+		$ffi->nghttp2_session_client_new(\FFI::addr($raw), $cbs, null);
+		$ffi->nghttp2_submit_settings($raw, 0, null, 0);
+		$keep = [];
+		$pairs = [[':method', 'GET'], [':scheme', 'http'], [':authority', 'h'], [':path', '/'], ['x-tag', 'one'], ['x-tag', 'two, three'], ['accept', '*/*']];
+		self::assertSame(1, $ffi->nghttp2_submit_request2($raw, null, $this->rawNv($ffi, $pairs, $keep), count($pairs), null, null));
+		$server->receive($this->rawDrain($ffi, $raw));
+		$ffi->nghttp2_session_del($raw);
+		$ffi->nghttp2_session_callbacks_del($cbs);
+		self::assertSame([['one', 'two, three'], ['*/*']], $values, 'A value that holds ", " stays one value.');
+		$server->close();
+	}
+
+	/**
+	 * @return array<string, array{array<string, string>, string}>
+	 */
+	public static function forbiddenOutgoingFields(): array
+	{
+		return [
+			'connection' => [['connection' => 'keep-alive'], 'connection-specific'],
+			'keep-alive' => [['keep-alive' => 'timeout=5'], 'connection-specific'],
+			'proxy-connection' => [['proxy-connection' => 'close'], 'connection-specific'],
+			'transfer-encoding' => [['transfer-encoding' => 'chunked'], 'connection-specific'],
+			'upgrade' => [['upgrade' => 'websocket'], 'connection-specific'],
+			'te other than trailers' => [['te' => 'gzip'], 'connection-specific'],
+			'undefined pseudo-header' => [[':evil' => 'x'], 'not defined'],
+			'leading space' => [['x-pad' => ' value'], 'space or tab'],
+			'trailing tab' => [['x-pad' => "value\t"], 'space or tab'],
+			'only a space' => [['x-pad' => ' '], 'space or tab'],
+		];
+	}
+
+	/**
+	 * @dataProvider forbiddenOutgoingFields
+	 * @param array<string, string> $field The forbidden field.
+	 * @param string $reason Part of the expected message.
+	 */
+	public function testRequestRejectsAFieldHttp2Forbids(array $field, string $reason)
+	{
+		$client = new TH2Session(false);
+		$client->submitSettings([]);
+		try {
+			$client->request([':method' => 'GET', ':scheme' => 'http', ':authority' => 'h', ':path' => '/'] + $field);
+			self::fail('The field was accepted.');
+		} catch (THttp2Exception $e) {
+			self::assertStringContainsString($reason, $e->getMessage());
+		}
+		self::assertSame([TNgHttp2::FRAME_SETTINGS], $this->frameTypes(substr($client->send(), 24)), 'No request was submitted (after the 24-byte preface).');
+		$client->close();
+	}
+
+	public function testNormalizeHeadersAcceptsTheFieldsHttp2Allows()
+	{
+		self::assertSame(
+			[':method' => 'CONNECT', ':protocol' => 'websocket', 'te' => 'Trailers', 'x-inner' => 'a b', 'x-empty' => ''],
+			TH2Session::normalizeHeaders(['te' => 'Trailers', ':method' => 'CONNECT', 'x-inner' => 'a b', ':protocol' => 'websocket', 'X-Empty' => ''])
+		);
+		self::assertSame(['grpc-status' => '0'], TH2Session::normalizeHeaders(['Grpc-Status' => '0'], true));
+		try {
+			TH2Session::normalizeHeaders([':status' => '200'], true);
+			self::fail('A pseudo-header was accepted in trailers.');
+		} catch (THttp2Exception $e) {
+			self::assertStringContainsString('trailers carry no pseudo-header', $e->getMessage());
+		}
+	}
+
+	public function testSubmitTrailersRejectsAPseudoHeader()
+	{
+		[$server, $client] = $this->newPair();
+		$request = $client->request([':method' => 'POST', ':scheme' => 'http', ':authority' => 'h', ':path' => '/']);
+		try {
+			$client->submitTrailers($request->getStreamId(), [':status' => '200']);
+			self::fail('A pseudo-header was accepted in trailers.');
+		} catch (THttp2Exception $e) {
+			self::assertStringContainsString('trailers carry no pseudo-header', $e->getMessage());
+		}
+		$server->close();
+		$client->close();
+	}
+
+	public function testPushedDataReturnsToTheConnectionWindowUnderConsumeOnRead()
+	{
+		// Push is enabled explicitly; a pushed stream has no TH2Stream, so its DATA is discarded and,
+		// with automatic window updates off, returned to the connection window by the session.
+		$options = new TH2Options();
+		$options->setConsumeOnRead(true);
+		$client = new TH2Session(false, $options);
+		$client->submitSettings([TNgHttp2::SETTINGS_ENABLE_PUSH => 1]);
+		$client->request([':method' => 'GET', ':scheme' => 'http', ':authority' => 'h', ':path' => '/'], true);
+		$client->send();
+		$data = str_repeat('p', 16000);
+		$client->receive($this->rawFrame(TNgHttp2::FRAME_SETTINGS, 0, 0, '')
+			. $this->rawFrame(TNgHttp2::FRAME_SETTINGS, 0x01, 0, '')
+			. $this->rawFrame(TNgHttp2::FRAME_PUSH_PROMISE, 0x04, 1, pack('N', 2) . "\x82\x86\x84\x41\x01h")
+			. $this->rawFrame(TNgHttp2::FRAME_HEADERS, 0x04, 2, "\x88")
+			. str_repeat($this->rawFrame(TNgHttp2::FRAME_DATA, 0, 2, $data), 4));
+		$updates = array_values(array_filter($this->frames($client->send()), fn ($frame) => $frame['type'] === TNgHttp2::FRAME_WINDOW_UPDATE && $frame['streamId'] === 0));
+		self::assertNotEmpty($updates, 'The pushed bytes went back to the connection window.');
+		$client->close();
 	}
 
 	/**

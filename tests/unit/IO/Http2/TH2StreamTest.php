@@ -36,6 +36,59 @@ class TH2StreamTest extends PHPUnit\Framework\TestCase
 		self::assertSame('POST', $stream->getHeader(':method'), 'Merge overwrites.');
 	}
 
+	public function testHeaderValuesKeepRepeatedFieldsApart()
+	{
+		$stream = $this->stream([':status' => '200', 'set-cookie' => 'a=1; Expires=Wed, 21 Oct 2026 07:28:00 GMT, b=2', 'x-one' => 'v']);
+		self::assertSame(['a=1; Expires=Wed, 21 Oct 2026 07:28:00 GMT, b=2'], $stream->getHeaderValues('set-cookie'), 'Without separate values the joined one is the only one.');
+		$stream->mergeHeaderValues(['set-cookie' => ['a=1; Expires=Wed, 21 Oct 2026 07:28:00 GMT', 'b=2']]);
+		self::assertSame(['a=1; Expires=Wed, 21 Oct 2026 07:28:00 GMT', 'b=2'], $stream->getHeaderValues('set-cookie'));
+		self::assertSame(['v'], $stream->getHeaderValues('x-one'), 'A field present once yields one value.');
+		self::assertSame([], $stream->getHeaderValues('x-absent'), 'An absent field yields none.');
+		$stream->mergeHeaderValues([]);
+		self::assertCount(2, $stream->getHeaderValues('set-cookie'), 'No values leaves the recorded ones.');
+		$stream->mergeHeaders(['set-cookie' => 'c=3']);
+		self::assertSame(['c=3'], $stream->getHeaderValues('set-cookie'), 'A merged field drops its stale separate values.');
+	}
+
+	public function testTrailersStayApartFromTheHeaders()
+	{
+		$stream = $this->stream([':method' => 'POST', 'authorization' => 'Bearer good']);
+		self::assertSame([], $stream->getTrailers());
+		self::assertNull($stream->getTrailer('authorization'));
+		$stream->pushTrailers(['authorization' => 'Bearer evil', 'x-checksum' => 'abc']);
+		self::assertSame('Bearer good', $stream->getHeader('authorization'), 'A trailer never replaces a header.');
+		self::assertSame('Bearer evil', $stream->getTrailer('authorization'));
+		self::assertSame(['authorization' => 'Bearer evil', 'x-checksum' => 'abc'], $stream->getTrailers());
+	}
+
+	public function testInformationalHeadersKeepOnlyTheLatestResponse()
+	{
+		$stream = $this->stream([':method' => 'GET']);
+		self::assertSame([], $stream->getInformationalHeaders());
+		$stream->pushInformationalHeaders([':status' => '103', 'link' => '</a.css>; rel=preload']);
+		$stream->pushInformationalHeaders([':status' => '103', 'x-second' => 'yes']);
+		self::assertSame([':status' => '103', 'x-second' => 'yes'], $stream->getInformationalHeaders(), 'Each 1xx replaces the one before.');
+		self::assertSame([':method' => 'GET'], $stream->getHeaders(), 'No 1xx field reaches the header section.');
+		self::assertFalse($stream->hasFinalResponse());
+	}
+
+	public function testSendTrailersValidatesBeforeTheStreamChanges()
+	{
+		$stream = $this->stream();
+		foreach ([['bad name' => 'x'], [':status' => '200'], ['x-dup' => '1', 'X-Dup' => '2'], ['connection' => 'close'], ['x-pad' => ' v']] as $trailers) {
+			try {
+				$stream->sendTrailers($trailers);
+				self::fail('The trailers were accepted: ' . json_encode($trailers));
+			} catch (THttp2Exception $e) {
+				self::assertFalse($stream->isLocalClosed(), 'A rejected block leaves the local side open.');
+				self::assertFalse($stream->hasTrailersPending());
+			}
+		}
+		$stream->sendTrailers(['X-Checksum' => 'abc']);
+		self::assertTrue($stream->hasTrailersPending());
+		self::assertSame(['x-checksum' => 'abc'], $stream->consumeTrailers(), 'The queued trailers are normalized.');
+	}
+
 	public function testIncomingReadCapAndTell()
 	{
 		$stream = $this->stream();
@@ -798,6 +851,22 @@ class TH2StreamTest extends PHPUnit\Framework\TestCase
 		self::assertSame(1, $future->await());
 	}
 
+	public function testWriteAsyncCapsTheDefaultMarkWhenThePeerWindowIsLarge()
+	{
+		$this->requireAsync();
+		$session = $this->createMock(TH2Session::class);
+		$session->method('getStreamRemoteWindowSize')->willReturn(0x7FFFFFFF);   // a peer that grants everything
+		$stream = new TH2Stream($session, 1, []);
+		$mark = TH2Stream::DEFAULT_WRITE_HIGH_WATER_MARK;
+		self::assertSame($mark, $stream->writeAsync(str_repeat('a', $mark)), 'At the cap: returns at once.');
+		$future = TAsync::run(fn () => $stream->writeAsync('b'));
+		self::assertFalse($future->isComplete(), 'Past the cap: waits, however large the window.');
+		$stream->drainOutgoing(1);
+		self::assertSame(1, $future->await());
+		$stream->setWriteHighWaterMark($mark * 4);
+		self::assertSame(1, $stream->writeAsync('c'), 'An explicit mark above the cap applies as set.');
+	}
+
 	public function testWriteAsyncTreatsAnUnknownStreamWindowAsZero()
 	{
 		$this->requireAsync();
@@ -975,14 +1044,15 @@ class TH2StreamTest extends PHPUnit\Framework\TestCase
 		$stream = $this->stream([':method' => 'GET']);
 		$future = TAsync::run(fn () => $stream->awaitResponse());
 		self::assertFalse($future->isComplete());
-		$stream->mergeHeaders([':status' => '103', 'link' => '</style.css>; rel=preload']);
-		TAsync::sleep(0.001);                                  // the loop resumes the fiber: a 1xx keeps it waiting
+		$stream->pushInformationalHeaders([':status' => '103', 'link' => '</style.css>; rel=preload']);
+		TAsync::sleep(0.001);                                  // a 1xx keeps the fiber waiting
 		self::assertFalse($future->isComplete(), 'A 1xx keeps the wait going.');
 		self::assertFalse($stream->hasFinalResponse());
 		$stream->mergeHeaders([':status' => '200']);
 		$headers = $future->await();
 		self::assertSame('200', $headers[':status']);
-		self::assertSame('</style.css>; rel=preload', $headers['link'], 'The informational headers were merged too.');
+		self::assertArrayNotHasKey('link', $headers, 'The informational headers stay apart.');
+		self::assertSame([':status' => '103', 'link' => '</style.css>; rel=preload'], $stream->getInformationalHeaders());
 	}
 
 	public function testAwaitResponseThrowsWhenThePeerEndsTheStreamFirst()

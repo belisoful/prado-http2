@@ -57,6 +57,22 @@ class TH2OptionsTest extends PHPUnit\Framework\TestCase
 		self::assertTrue($options->isEmpty());
 	}
 
+	public function testMaxIncomingBufferSize()
+	{
+		$options = new TH2Options();
+		self::assertNull($options->getMaxIncomingBufferSize(), 'Null leaves the session default in place.');
+		$options->setMaxIncomingBufferSize(1048576);
+		self::assertSame(1048576, $options->getMaxIncomingBufferSize());
+		self::assertFalse($options->isEmpty());
+		$options->setMaxIncomingBufferSize(0);
+		self::assertSame(0, $options->getMaxIncomingBufferSize(), 'Zero turns the limit off.');
+		self::assertFalse($options->isEmpty(), 'Zero is a set value, not the default.');
+		$options->setMaxIncomingBufferSize(-5);
+		self::assertSame(0, $options->getMaxIncomingBufferSize(), 'A negative value is treated as zero.');
+		$options->setMaxIncomingBufferSize(null);
+		self::assertTrue($options->isEmpty());
+	}
+
 	public function testPropertyAccessThroughComponentMagic()
 	{
 		// Prado property system: getters/setters are reachable as properties.

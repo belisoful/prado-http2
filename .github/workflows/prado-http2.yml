@@ -12,7 +12,7 @@ permissions:
 jobs:
   composerext:
     name: Tests (PHP ${{ matrix.php-versions }})
-    # Ubuntu 24.04 ships libnghttp2 1.59.0, older than the 1.60.0 this binding needs; 26.04 ships 1.68.0.
+    # Ubuntu 24.04 ships libnghttp2 1.59.0, older than the 1.61.0 this binding needs; 26.04 ships 1.68.0.
     runs-on: ubuntu-26.04
     timeout-minutes: 30
 

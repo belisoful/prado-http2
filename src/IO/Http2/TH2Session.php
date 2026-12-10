@@ -38,10 +38,14 @@ use Revolt\EventLoop\Suspension;
  * provider; an empty open stream defers until {@see resumeStream()} (triggered by a write).
  *
  * Header names are lowercased on submit (RFC 9113 §8.2.1), pseudo-headers are sent first (§8.3),
- * and a name given twice in any letter case throws `http2_header_duplicate`.  A name that is not a
- * token, and a value with a CR, LF, or NUL character, throw `http2_header_invalid`.  A received
- * field that repeats keeps every value: `cookie` rejoins with `; `, any other name combines with
- * `, `.  A received header block larger than the {@see getMaxHeaderListSize() header list limit}
+ * and a name given twice in any letter case throws `http2_header_duplicate`.  A field HTTP/2
+ * forbids throws `http2_header_invalid` ({@see normalizeHeaders()}): a name that is not a token, an
+ * undefined pseudo-header, a connection-specific field, and a value with a CR, LF, or NUL character
+ * or with a space or tab at either end.  A received field that repeats keeps every value: `cookie`
+ * rejoins with `; `, any other name combines with `, `, and {@see TH2Stream::getHeaderValues()}
+ * keeps them apart.  Received trailers go to {@see TH2Stream::getTrailers()} and a received 1xx
+ * response to {@see TH2Stream::getInformationalHeaders()}; neither changes
+ * {@see TH2Stream::getHeaders()}.  A received header block larger than the {@see getMaxHeaderListSize() header list limit}
  * (64 KiB unless {@see TH2Options::setMaxHeaderListSize()} sets another) is dropped and its stream
  * reset: nghttp2 does not bound the decoded size of a header block.  A client session declines
  * server push (`SETTINGS_ENABLE_PUSH => 0`) when it {@see submitSettings() submits settings},
@@ -53,7 +57,10 @@ use Revolt\EventLoop\Suspension;
  * still open; every later nghttp2 call throws `http2_session_closed`.
  *
  * Flow control is nghttp2's by default: it reopens the peer's window as DATA arrives, so a stream
- * buffers whatever the peer sends until the application reads it.
+ * buffers what the peer sends until the application reads it.  The
+ * {@see getMaxIncomingBufferSize() incoming buffer limit} (16 MiB unless
+ * {@see TH2Options::setMaxIncomingBufferSize()} sets another) bounds what the streams hold unread
+ * together: the stream whose DATA would pass it is reset.
  * {@see TH2Options::setConsumeOnRead()} reopens the window as the application reads instead, which
  * bounds each stream's buffer at the window.  {@see TH2Options::setNoAutoWindowUpdate()} leaves the
  * accounting to the application ({@see consume()}).
@@ -78,7 +85,8 @@ use Revolt\EventLoop\Suspension;
  * {@see send()}, writes what the transport accepts, waits until the transport is readable, accepts
  * more output, or a submit queued output, and feeds what it reads to {@see receive()}.  It returns
  * once the session no longer wants I/O or a cancellation token ends it, and closes the session
- * when the transport ends or a read or write on it fails.  Every submit ({@see respond()},
+ * when the transport ends or a read or write on it fails.  It holds at most about 64 KiB of output
+ * for the transport, so a peer that does not read stops the session's output, not its memory.  Every submit ({@see respond()},
  * {@see resumeStream()} behind a stream write, {@see goaway()}, ...) wakes a waiting pump, so a
  * worker fiber's response reaches the wire without the caller flushing.
  *
@@ -92,9 +100,11 @@ use Revolt\EventLoop\Suspension;
  * Stream events ('on' prefix), each raised with the session as sender and the {@see TH2Stream} as param:
  *  - onRequest: a server request stream's headers are complete.
  *  - onResponse: a client request's final (non-1xx) response headers arrived.
- *  - onInformationalResponse: a client received a 1xx informational response (100, 103, ...).
+ *  - onInformationalResponse: a client received a 1xx informational response (100, 103, ...); read
+ *    it from {@see TH2Stream::getInformationalHeaders()}.
  *  - onTrailers: a trailing header block arrived (a second HEADERS on the stream): request trailers
- *    on the server, response trailers (no `:status`) on the client.
+ *    on the server, response trailers (no `:status`) on the client; read them from
+ *    {@see TH2Stream::getTrailers()}.
  *  - onData: DATA arrived on a stream (read it via the stream).
  *  - onClose: a stream closed: nghttp2 closed it (completion, a reset), or the session closed with
  *    the stream still open.
@@ -102,7 +112,8 @@ use Revolt\EventLoop\Suspension;
  * Diagnostic events ('on' prefix), raised with the session as sender:
  *  - onFrameSent / onFrameNotSent / onInvalidFrame: an array of `type`, `streamId`, `flags` (and an
  *    nghttp2 `error` code for the latter two).  onInvalidFrame also reports a header block over the
- *    header list limit, with `error` {@see TNgHttp2::ERR_TEMPORAL_CALLBACK_FAILURE}.
+ *    header list limit, with `error` {@see TNgHttp2::ERR_TEMPORAL_CALLBACK_FAILURE}, and DATA over
+ *    the incoming buffer limit, with `error` {@see TNgHttp2::ERR_FLOW_CONTROL}.
  *  - onSessionError: nghttp2's message string for a session-level error.
  *
  * @author Brad Anderson <belisoful@icloud.com>
@@ -125,6 +136,13 @@ class TH2Session extends TComponent
 	 * @since 1.5.0
 	 */
 	public const DEFAULT_MAX_CONCURRENT_STREAMS = 100;
+
+	/**
+	 * @var int The most received bytes a session's streams hold unread together when
+	 *   {@see TH2Options::setMaxIncomingBufferSize()} sets none: 16 MiB.
+	 * @since 1.6.0
+	 */
+	public const DEFAULT_MAX_INCOMING_BUFFER_SIZE = 16777216;
 
 	/** @var ?\FFI\CData The nghttp2 callbacks, built once and shared by all sessions. */
 	private static ?\FFI\CData $_callbacks = null;
@@ -167,6 +185,9 @@ class TH2Session extends TComponent
 
 	/** @var array<int, int> The header list size accumulated per stream during reception (RFC 9113 §6.5.2). */
 	private array $_pendingHeaderSizes = [];
+
+	/** @var array<int, array<string, list<string>>> The separate values of the fields received more than once, per stream during reception. */
+	private array $_pendingHeaderValues = [];
 
 	/** @var bool Whether the session has been closed. */
 	private bool $_closed = false;
@@ -224,6 +245,25 @@ class TH2Session extends TComponent
 	 * @since 1.3.0
 	 */
 	private const PUMP_READ_LENGTH = 65536;
+
+	/**
+	 * @var int The output the pump holds for the transport before it stops draining nghttp2.  Past
+	 *   it, frames wait in nghttp2's queue, where its flood guard sees them.
+	 * @since 1.6.0
+	 */
+	private const PUMP_HELD_LIMIT = 65536;
+
+	/**
+	 * @var array<string, true> The pseudo-headers HTTP/2 defines (RFC 9113 §8.3, RFC 8441 `:protocol`).
+	 * @since 1.6.0
+	 */
+	private const PSEUDO_HEADERS = [':method' => true, ':scheme' => true, ':authority' => true, ':path' => true, ':protocol' => true, ':status' => true];
+
+	/**
+	 * @var array<string, true> The connection-specific fields HTTP/2 forbids (RFC 9113 §8.2.2); `te` is checked apart.
+	 * @since 1.6.0
+	 */
+	private const CONNECTION_FIELDS = ['connection' => true, 'keep-alive' => true, 'proxy-connection' => true, 'transfer-encoding' => true, 'upgrade' => true];
 
 	/**
 	 * Creates a server or client session over libnghttp2.
@@ -388,6 +428,26 @@ class TH2Session extends TComponent
 	protected function setPendingHeaderSizesDirect(array $value): void
 	{
 		$this->_pendingHeaderSizes = $value;
+	}
+
+	/**
+	 * Returns the separate values of the fields received more than once, by stream, by reference.
+	 * @return array<int, array<string, list<string>>> The repeated field values, by reference.
+	 * @since 1.6.0
+	 */
+	protected function &getPendingHeaderValuesDirect(): array
+	{
+		return $this->_pendingHeaderValues;
+	}
+
+	/**
+	 * Sets the separate values of the fields received more than once, by stream.
+	 * @param array<int, array<string, list<string>>> $value The repeated field values.
+	 * @since 1.6.0
+	 */
+	protected function setPendingHeaderValuesDirect(array $value): void
+	{
+		$this->_pendingHeaderValues = $value;
 	}
 
 	/**
@@ -869,6 +929,21 @@ class TH2Session extends TComponent
 	}
 
 	/**
+	 * Returns the most received bytes this session's streams hold unread together.  A DATA chunk
+	 * that would take the unread total past it is dropped, its stream is reset
+	 * (RST_STREAM ENHANCE_YOUR_CALM), and {@see onInvalidFrame} is raised with `error`
+	 * {@see TNgHttp2::ERR_FLOW_CONTROL}.  Under automatic flow control nghttp2 reopens the peer's
+	 * window as DATA arrives, so this limit bounds a body the application does not read.
+	 * @return int The limit in bytes ({@see TH2Options::setMaxIncomingBufferSize()}, else
+	 *   {@see DEFAULT_MAX_INCOMING_BUFFER_SIZE}), or 0 for no limit.
+	 * @since 1.6.0
+	 */
+	public function getMaxIncomingBufferSize(): int
+	{
+		return $this->getOptionsDirect()?->getMaxIncomingBufferSize() ?? self::DEFAULT_MAX_INCOMING_BUFFER_SIZE;
+	}
+
+	/**
 	 * Returns a setting value the peer advertised (e.g. {@see TNgHttp2::SETTINGS_ENABLE_CONNECT_PROTOCOL}).
 	 * @param int $id A {@see TNgHttp2} `SETTINGS_*` id.
 	 * @throws THttp2Exception When the session is closed.
@@ -943,7 +1018,7 @@ class TH2Session extends TComponent
 	public function request(array $headers, bool $endStream = false): TH2Stream
 	{
 		$this->assertOpen();
-		$headers = $this->normalizeHeaders($headers);
+		$headers = static::normalizeHeaders($headers);
 		$keep = [];
 		$nva = $this->buildHeaders($headers, $keep);
 		// Without a data provider nghttp2 sets END_STREAM on the HEADERS frame.
@@ -983,7 +1058,7 @@ class TH2Session extends TComponent
 	public function respond(TH2Stream $stream, array $headers, bool $endStream = false): void
 	{
 		$this->assertOpen();
-		$headers = $this->normalizeHeaders($headers);
+		$headers = static::normalizeHeaders($headers);
 		$keep = [];
 		$nva = $this->buildHeaders($headers, $keep);
 		$informational = str_starts_with($headers[':status'] ?? '', '1');
@@ -1015,7 +1090,7 @@ class TH2Session extends TComponent
 	public function submitTrailers(int $streamId, array $headers): void
 	{
 		$this->assertOpen();
-		$headers = $this->normalizeHeaders($headers);
+		$headers = static::normalizeHeaders($headers, true);
 		$keep = [];
 		$nva = $this->buildHeaders($headers, $keep);
 		$result = $this->getFfiDirect()->nghttp2_submit_trailer($this->getSessionDirect(), $streamId, $nva, count($headers));
@@ -1122,6 +1197,23 @@ class TH2Session extends TComponent
 	 */
 	public function send(): string
 	{
+		return $this->produceOutput(0);
+	}
+
+	/**
+	 * Drains the bytes the session has to send, as {@see send()} does, and stops once $limit bytes
+	 * are produced.  The rest stays in nghttp2's queue for the next call.  {@see pump()} drains
+	 * through it, so the output it holds for the transport stays bounded.
+	 * @param int $limit The byte count after which draining stops, or 0 for no limit.
+	 * @throws THttp2Exception When nghttp2 fails to produce output, or `http2_session_busy` when
+	 *   another send() on this session is in progress.
+	 * @throws \Throwable The first Throwable an event handler or data provider raised.
+	 * @return string The bytes to write to the transport ('' when none).
+	 * @phpstan-impure
+	 * @since 1.6.0
+	 */
+	private function produceOutput(int $limit): string
+	{
 		$this->assertOpen();
 		if ($this->getSendingDirect()) {
 			// nghttp2 is producing this session's output (an onFrameSent handler runs, or a fiber is
@@ -1145,6 +1237,9 @@ class TH2Session extends TComponent
 					break;
 				}
 				$output .= \FFI::string($pointer, $count);
+				if ($limit > 0 && strlen($output) >= $limit) {
+					break;
+				}
 			}
 		} finally {
 			$this->setSendingDirect(false);
@@ -1231,6 +1326,11 @@ class TH2Session extends TComponent
 	 * Drives the session over a transport on the PRADO event loop.  Each round drains {@see send()}
 	 * and writes what the transport accepts at once (its stream is non-blocking); the rest is held
 	 * for the next round, so the pump keeps reading while the peer's socket buffer is full.  The
+	 * pump holds at most about 64 KiB: past that it stops draining nghttp2, so frames wait in
+	 * nghttp2's queue and stream bytes wait in their {@see TH2Stream} until the transport takes
+	 * more.  A peer that sends and never reads then trips nghttp2's flood guard (a PING or SETTINGS
+	 * flood fills nghttp2's queue with acknowledgements), and receive() throws
+	 * `http2_session_recv_failed`.  The
 	 * pump returns once nothing is held and the session no longer {@see wantsIo() wants I/O} (a
 	 * GOAWAY exchange has completed).  Otherwise it suspends the current fiber until the transport is
 	 * readable, the transport accepts more of the held output, or a submit queued output
@@ -1270,14 +1370,21 @@ class TH2Session extends TComponent
 		$held = '';   // output the transport has not accepted yet
 		try {
 			while (!$this->getClosedDirect()) {
-				// Drain nghttp2 in full: a submit made during a handler is picked up in this round.
-				while (!$this->getClosedDirect() && ($output = $this->send()) !== '') {
+				// Drain nghttp2 up to the held limit: a submit made during a handler is picked up in
+				// this round.  Past the limit the frames wait in nghttp2's queue, so a peer that sends
+				// and never reads trips nghttp2's flood guard instead of growing this buffer.
+				while (!$this->getClosedDirect() && strlen($held) < self::PUMP_HELD_LIMIT
+					&& ($output = $this->produceOutput(self::PUMP_HELD_LIMIT - strlen($held))) !== '') {
 					$held .= $output;
 				}
 				if ($held !== '') {
+					$full = strlen($held) >= self::PUMP_HELD_LIMIT;
 					$held = $this->writeTransport($inner, $held);
 					if ($this->getClosedDirect()) {
 						return;   // the write failed: the connection is gone
+					}
+					if ($held === '' && $full) {
+						continue;   // the transport took a full round: nghttp2 may have more
 					}
 				}
 				if ($held === '' && !$this->wantsIo()) {
@@ -1572,6 +1679,7 @@ class TH2Session extends TComponent
 		$this->setStreamsDirect([]);
 		$this->setPendingHeadersDirect([]);
 		$this->setPendingHeaderSizesDirect([]);
+		$this->setPendingHeaderValuesDirect([]);
 		$this->setUnsentOutputDirect('');
 		$this->wakePump(self::PUMP_OUTPUT);   // a waiting pump() returns
 		if ($this->getNativeDepthDirect() > 0) {
@@ -1652,10 +1760,12 @@ class TH2Session extends TComponent
 		$pending[$streamId] = [];
 		$sizes = &$this->getPendingHeaderSizesDirect();
 		$sizes[$streamId] = 0;
+		$values = &$this->getPendingHeaderValuesDirect();
+		unset($values[$streamId]);
 	}
 
 	/**
-	 * Forgets the header block a stream has accumulated, with its size.
+	 * Forgets the header block a stream has accumulated, with its size and repeated values.
 	 * @param int $streamId The stream identifier.
 	 * @since 1.4.0
 	 */
@@ -1665,12 +1775,15 @@ class TH2Session extends TComponent
 		unset($pending[$streamId]);
 		$sizes = &$this->getPendingHeaderSizesDirect();
 		unset($sizes[$streamId]);
+		$values = &$this->getPendingHeaderValuesDirect();
+		unset($values[$streamId]);
 	}
 
 	/**
 	 * Records one received header for a stream.  A repeated name keeps every value: `cookie`
 	 * crumbs rejoin with `; ` (RFC 9113 §8.2.3) and any other field combines with `, `
-	 * (RFC 9110 §5.3).  The block's header list size grows by name length, value length, and 32
+	 * (RFC 9110 §5.3).  The separate values of a repeated name are kept as well, for
+	 * {@see TH2Stream::getHeaderValues()}: `set-cookie` cannot be combined (RFC 9110 §5.3).  The block's header list size grows by name length, value length, and 32
 	 * (RFC 9113 §6.5.2).  Once it passes {@see getMaxHeaderListSize()} the block is dropped,
 	 * {@see onInvalidFrame} is raised with `error` {@see TNgHttp2::ERR_TEMPORAL_CALLBACK_FAILURE}, and
 	 * that code is returned: nghttp2 resets the stream and reports none of the block's later fields.
@@ -1692,6 +1805,9 @@ class TH2Session extends TComponent
 		$sizes[$streamId] = $size;
 		$pending = &$this->getPendingHeadersDirect();
 		if (isset($pending[$streamId][$name])) {
+			$values = &$this->getPendingHeaderValuesDirect();
+			$values[$streamId][$name] ??= [$pending[$streamId][$name]];
+			$values[$streamId][$name][] = $value;
 			$pending[$streamId][$name] .= ($name === 'cookie' ? '; ' : ', ') . $value;
 		} else {
 			$pending[$streamId][$name] = $value;
@@ -1702,6 +1818,11 @@ class TH2Session extends TComponent
 	/**
 	 * Handles a completed frame: opens streams on a first HEADERS, routes a later HEADERS as
 	 * trailers (or, on the client, as an informational or final response), and tracks END_STREAM.
+	 * Each block keeps to its own place on the stream: the header section in
+	 * {@see TH2Stream::getHeaders()}, trailers in {@see TH2Stream::getTrailers()}, and the latest
+	 * 1xx response in {@see TH2Stream::getInformationalHeaders()}.  A trailer or 1xx field never
+	 * replaces a field of the header section (RFC 9110 §6.5.1, §15.2), and 1xx responses do not
+	 * accumulate.
 	 * @param \FFI\CData $frame The nghttp2_frame_hd of the received frame.
 	 * @return int Always 0 (continue).
 	 */
@@ -1711,12 +1832,14 @@ class TH2Session extends TComponent
 		$endStream = ($frame->flags & TNgHttp2::FLAG_END_STREAM) !== 0;
 		if ($frame->type === TNgHttp2::FRAME_HEADERS) {
 			$headers = $this->getPendingHeadersDirect()[$streamId] ?? [];
+			$values = $this->getPendingHeaderValuesDirect()[$streamId] ?? [];
 			$this->dropPendingHeaders($streamId);
 			$streams = &$this->getStreamsDirect();
 			if ($this->getIsServerDirect()) {
 				$stream = $streams[$streamId] ?? null;
 				if ($stream === null) {
 					$stream = Prado::createComponent(TH2Stream::class, $this, $streamId, $headers);
+					$stream->mergeHeaderValues($values);
 					$streams[$streamId] = $stream;
 					if ($endStream) {
 						$stream->markRemoteClosed();
@@ -1724,7 +1847,7 @@ class TH2Session extends TComponent
 					$this->onRequest($stream);
 				} else {
 					// A second HEADERS on a request stream is the client's trailing header block.
-					$stream->mergeHeaders($headers);
+					$stream->pushTrailers($headers);
 					if ($endStream) {
 						$stream->markRemoteClosed();
 					}
@@ -1734,16 +1857,21 @@ class TH2Session extends TComponent
 				$stream = $streams[$streamId] ?? null;
 				if ($stream !== null) {
 					$frameStatus = $headers[':status'] ?? null;
-					$priorStatus = $stream->getHeader(':status');
-					$stream->mergeHeaders($headers);
-					if ($endStream) {
-						$stream->markRemoteClosed();
-					}
 					if ($frameStatus !== null && $frameStatus !== '' && $frameStatus[0] === '1') {
+						$stream->pushInformationalHeaders($headers);
 						$this->onInformationalResponse($stream);
-					} elseif ($frameStatus === null && $priorStatus !== null) {
+					} elseif ($frameStatus === null && $stream->hasFinalResponse()) {
+						$stream->pushTrailers($headers);
+						if ($endStream) {
+							$stream->markRemoteClosed();
+						}
 						$this->onTrailers($stream);
 					} else {
+						$stream->mergeHeaders($headers);
+						$stream->mergeHeaderValues($values);
+						if ($endStream) {
+							$stream->markRemoteClosed();
+						}
 						$this->onResponse($stream);
 					}
 				}
@@ -1755,10 +1883,16 @@ class TH2Session extends TComponent
 	}
 
 	/**
-	 * Handles a DATA chunk: buffers it on the stream and raises {@see onData}.  A stream set to
-	 * {@see TH2Stream::setResetAfterEnd() reset after its end} whose local side is closed discards
-	 * the chunk and raises nothing: its END_STREAM frame may wait on the peer's window, and the
-	 * buffer would grow until then.
+	 * Handles a DATA chunk: buffers it on the stream and raises {@see onData}.  These chunks are
+	 * discarded, with nothing raised:
+	 *  - a chunk for a stream with no {@see TH2Stream} (a pushed stream);
+	 *  - a chunk for a stream set to {@see TH2Stream::setResetAfterEnd() reset after its end} whose
+	 *    local side is closed: its END_STREAM frame may wait on the peer's window, and the buffer
+	 *    would grow until then;
+	 * A chunk that would take the bytes the streams hold unread past
+	 * {@see getMaxIncomingBufferSize()} is discarded too: its stream is reset
+	 * (RST_STREAM ENHANCE_YOUR_CALM) and {@see onInvalidFrame} is raised with `error`
+	 * {@see TNgHttp2::ERR_FLOW_CONTROL}.
 	 * @param int $streamId The stream identifier.
 	 * @param string $bytes The received bytes.
 	 * @return int Always 0 (continue).
@@ -1766,17 +1900,35 @@ class TH2Session extends TComponent
 	private function handleDataChunk(int $streamId, string $bytes): int
 	{
 		$stream = $this->getStreamsDirect()[$streamId] ?? null;
-		if ($stream === null) {
+		if ($stream === null || ($stream->getResetAfterEnd() && $stream->isLocalClosed())) {
+			// Nothing will read these bytes: a pushed stream, or one this side is done with.
+			$this->discardReceived(strlen($bytes));
 			return 0;
 		}
-		if ($stream->getResetAfterEnd() && $stream->isLocalClosed()) {
-			// The application finished and asked the peer to stop: nothing will read these bytes.
+		$limit = $this->getMaxIncomingBufferSize();
+		if ($limit > 0 && $this->getIncomingBufferedLength() + strlen($bytes) > $limit) {
 			$this->discardReceived(strlen($bytes));
+			$this->resetStream($streamId, TNgHttp2::ENHANCE_YOUR_CALM);
+			$this->onInvalidFrame(['type' => TNgHttp2::FRAME_DATA, 'streamId' => $streamId, 'flags' => 0, 'error' => TNgHttp2::ERR_FLOW_CONTROL]);
 			return 0;
 		}
 		$stream->pushIncoming($bytes);
 		$this->onData($stream);
 		return 0;
+	}
+
+	/**
+	 * Returns the received bytes the session's streams hold unread together.
+	 * @return int The unread byte count.
+	 * @since 1.6.0
+	 */
+	private function getIncomingBufferedLength(): int
+	{
+		$total = 0;
+		foreach ($this->getStreamsDirect() as $stream) {
+			$total += $stream->getIncomingLength();
+		}
+		return $total;
 	}
 
 	/**
@@ -1891,17 +2043,25 @@ class TH2Session extends TComponent
 	 * Lowercases header names, rejects a name given twice, and orders pseudo-headers first.  HTTP/2
 	 * field names are lowercase (RFC 9113 §8.2.1; nghttp2 rejects an uppercase name) and a
 	 * pseudo-header after a regular field is malformed (§8.3): nghttp2 submits it and the peer resets
-	 * the stream.
-	 * A name that is not a token (with one leading colon for a pseudo-header) and a value with a CR,
-	 * LF, or NUL character are rejected (§8.2.1): nghttp2 would send them, and a peer either drops
-	 * the field without notice or treats the message as malformed.
+	 * the stream.  These are rejected as well, since nghttp2 would send them and the peer would drop
+	 * the field or reset the stream:
+	 *  - a name that is not a token, with one leading colon for a pseudo-header (§8.2.1);
+	 *  - a pseudo-header other than `:method`, `:scheme`, `:authority`, `:path`, `:protocol`, and
+	 *    `:status` (§8.3), and any pseudo-header in trailers (§8.1);
+	 *  - a connection-specific field: `connection`, `keep-alive`, `proxy-connection`,
+	 *    `transfer-encoding`, `upgrade`, and `te` with a value other than `trailers` (§8.2.2);
+	 *  - a value with a CR, LF, or NUL character, or one that starts or ends with a space or tab
+	 *    (§8.2.1).
+	 * {@see request()}, {@see respond()}, {@see submitTrailers()}, and
+	 * {@see TH2Stream::sendTrailers()} call it.  Public and static since 1.6.0.
 	 * @param array<string, string> $headers The header name => value pairs as given.
+	 * @param bool $trailers Whether the fields are a trailing header block. Default false. Since 1.6.0.
 	 * @throws THttp2Exception `http2_header_duplicate` when two names differ only by letter case;
 	 *   `http2_header_invalid` for a name or a value HTTP/2 forbids.
 	 * @return array<string, string> The normalized headers, pseudo-headers first.
 	 * @since 1.2.0
 	 */
-	private function normalizeHeaders(array $headers): array
+	public static function normalizeHeaders(array $headers, bool $trailers = false): array
 	{
 		$pseudo = [];
 		$regular = [];
@@ -1917,9 +2077,21 @@ class TH2Session extends TComponent
 			if (strpbrk($value, "\r\n\0") !== false) {
 				throw new THttp2Exception('http2_header_invalid', $name, 'the value holds a CR, LF, or NUL character');
 			}
+			if ($value !== trim($value, " \t")) {
+				throw new THttp2Exception('http2_header_invalid', $name, 'the value starts or ends with a space or tab');
+			}
 			if ($name[0] === ':') {
+				if ($trailers) {
+					throw new THttp2Exception('http2_header_invalid', $name, 'trailers carry no pseudo-header');
+				}
+				if (!isset(self::PSEUDO_HEADERS[$name])) {
+					throw new THttp2Exception('http2_header_invalid', $name, 'the pseudo-header is not defined');
+				}
 				$pseudo[$name] = $value;
 			} else {
+				if (isset(self::CONNECTION_FIELDS[$name]) || ($name === 'te' && strtolower($value) !== 'trailers')) {
+					throw new THttp2Exception('http2_header_invalid', $name, 'the field is connection-specific');
+				}
 				$regular[$name] = $value;
 			}
 		}
